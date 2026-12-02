@@ -2844,7 +2844,7 @@ document.getElementById('dlBtn').addEventListener('click', () => {
 })();
 
 /* ============================================================
-   9.5 留言板
+   9.5 留言板（云端共享 · Supabase）
    ============================================================ */
 (function(){
   const listEl = document.getElementById('nList');
@@ -2855,9 +2855,21 @@ document.getElementById('dlBtn').addEventListener('click', () => {
   const lenEl  = document.getElementById('nLen');
   const errEl  = document.getElementById('nErr');
   const sendEl = document.getElementById('nSend');
+  const sendSpan = sendEl ? sendEl.querySelector('span') : null;
 
-  const KEY = 'jh_notes_v1';
+  /* ---------- 云端配置 ---------- */
+  const API  = 'https://pdnjv1ntpnzunepoziue.supabase.co/rest/v1/notes';
+  const AK   = 'sb_publishable_9uE7-J8XTAScHl53lAxt0A_eKdWazdU';
+  const HDR  = { 'apikey': AK, 'Authorization': 'Bearer ' + AK };
+
+  const KEY = 'jh_notes_v1';        // 本机缓存（离线兜底 / 旧留言迁移源）
+  const OUT = 'jh_notes_out_v1';    // 没发成功的留言，下次自动补传
+  const MIG = 'jh_notes_migrated_v1';
   const MAX = 100;
+  const LIMIT = 150;
+
+  let rows  = [];
+  let state = 'idle';
 
   const BAD_CN = ['他妈','妈的','傻逼','傻b','傻比','煞笔','沙比','操你','草你','我操','卧槽',
                   '贱人','婊子','去死','死全家','脑残','弱智','智障','二逼','尼玛','贱货',
@@ -2871,30 +2883,86 @@ document.getElementById('dlBtn').addEventListener('click', () => {
     return BAD_EN.test(str);
   }
 
-  function load(){
-    try{
-      const v = JSON.parse(localStorage.getItem(KEY) || '[]');
-      return Array.isArray(v) ? v : [];
-    }catch(e){ return []; }
+  function js(o, fallback){ try{ const v = JSON.parse(localStorage.getItem(o) || 'null'); return v == null ? fallback : v; }catch(e){ return fallback; } }
+  function jset(o, v){ try{ localStorage.setItem(o, JSON.stringify(v)); }catch(e){} }
+  const store = {
+    cache(){ const v = js(KEY, []); return Array.isArray(v) ? v : []; },
+    cacheSet(a){ jset(KEY, a.slice(0, 150)); },
+    out(){ const v = js(OUT, []); return Array.isArray(v) ? v : []; },
+    outSet(a){ jset(OUT, a.slice(0, 60)); }
+  };
+
+  function pad(n){ return String(n).padStart(2, '0'); }
+  function fmt(iso){
+    if(!iso) return '';
+    const d = new Date(iso);
+    if(isNaN(d.getTime())) return '';
+    return d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate());
   }
-  function save(arr){
-    try{ localStorage.setItem(KEY, JSON.stringify(arr.slice(0, 150))); }catch(e){}
-  }
-  function today(){
-    const d = new Date();
-    return d.getFullYear() + '.' + String(d.getMonth() + 1).padStart(2, '0') + '.' + String(d.getDate()).padStart(2, '0');
+  function today(){ const d = new Date(); return d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate()); }
+
+  function norm(r){
+    return { n: r.name || '', t: r.body || '', a: !!r.is_anon, d: fmt(r.created_at) || '' };
   }
 
-  function render(){
-    const arr = load();
+  /* ---------- 云端读写 ---------- */
+  // 先用 apikey + Authorization 两个头；若项目只认 apikey，401/403 时自动退回只带 apikey
+  async function req(url, opt, plain){
+    const base = plain ? { 'apikey': AK } : HDR;
+    const headers = Object.assign({}, base, (opt && opt.headers) || {});
+    const r = await fetch(url, Object.assign({}, opt || {}, { headers, cache: 'no-store' }));
+    if((r.status === 401 || r.status === 403) && !plain) return req(url, opt, true);
+    return r;
+  }
+
+  async function readAll(){
+    const r = await req(API + '?select=id,created_at,name,body,is_anon&order=created_at.desc&limit=' + LIMIT, {});
+    if(!r.ok){ let m = ''; try{ m = (await r.text()).replace(/\s+/g, ' ').slice(0, 110); }catch(e){} throw new Error(r.status + ' ' + m); }
+    const list = await r.json();
+    return Array.isArray(list) ? list.map(norm) : [];
+  }
+
+  async function write(note){
+    const r = await req(API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Prefer': 'return=minimal' },
+      body: JSON.stringify({ name: note.n || '', body: note.t, is_anon: !!note.a })
+    });
+    if(!r.ok){ let msg = ''; try{ msg = (await r.text()).slice(0, 80); }catch(e){} throw new Error('write ' + r.status + ' ' + msg); }
+  }
+
+  async function flushOut(){
+    const q = store.out();
+    if(!q.length) return;
+    const left = [];
+    for(const it of q){
+      try{ await write(it); }catch(e){ left.push(it); }
+    }
+    store.outSet(left);
+  }
+
+  async function migrate(){
+    if(localStorage.getItem(MIG)) return;
+    const old = store.cache();
+    if(!old.length){ try{ localStorage.setItem(MIG, '1'); }catch(e){} return; }
+    for(const o of old){
+      if(!o || !o.t) continue;
+      try{ await write({ n: o.n, t: o.t, a: o.a }); }
+      catch(e){ return; }   // 网络没通就下次再补，不标记完成
+    }
+    try{ localStorage.setItem(MIG, '1'); }catch(e){}
+  }
+
+  /* ---------- 渲染 ---------- */
+  function render(tipNote){
     listEl.innerHTML = '';
-    if(!arr.length){
+    if(!rows.length){
       const empty = document.createElement('div');
       empty.className = 'n-empty';
-      empty.textContent = '还没有人留言。第一个写吧。';
+      empty.textContent = state === 'loading' ? '正在取回大家的留言…' : '还没有人留言。第一个写吧。';
       listEl.appendChild(empty);
     }else{
-      arr.forEach(n => {
+      rows.forEach(n => {
         const item = document.createElement('div');
         item.className = 'n-item';
         const p = document.createElement('p');
@@ -2912,11 +2980,60 @@ document.getElementById('dlBtn').addEventListener('click', () => {
     }
     const tip = document.createElement('p');
     tip.className = 'n-tip';
-    tip.textContent = '※ 留言保存在这台设备的浏览器里：刷新还在，换设备就看不到了。';
+    if(tipNote){
+      tip.textContent = tipNote;
+      if(state === 'fail'){
+        const retry = document.createElement('span');
+        retry.textContent = ' 点这里重连';
+        retry.style.cssText = 'cursor:pointer;text-decoration:underline;text-underline-offset:3px;color:var(--blue-deep)';
+        retry.addEventListener('click', () => { if(state === 'fail'){ state = 'loading'; refresh(); } });
+        tip.appendChild(retry);
+      }
+    }else if(state === 'ok'){
+      tip.textContent = '※ 共 ' + rows.length + ' 条留言，存在云端：所有人、所有设备打开看到的都是同一面墙。';
+    }else{
+      tip.textContent = '※ 留言存在云端，所有人、所有设备都能看到同一面墙。';
+    }
     listEl.appendChild(tip);
   }
 
-  function submit(){
+  let syncP = null;
+  function syncOnce(){
+    if(syncP) return syncP;
+    syncP = (async () => { try{ await flushOut(); await migrate(); } finally { syncP = null; } })();
+    return syncP;
+  }
+
+  let lastErr = '';
+  function shortErr(e){
+    let m = (e && e.message) || String(e);
+    if(/Failed to fetch|NetworkError|load failed/i.test(m)) m = '网络请求被拦截或断线';
+    return m.replace(/\s+/g, ' ').slice(0, 110);
+  }
+
+  let seq = 0;
+  async function refresh(){
+    const me = ++seq;
+    if(state !== 'ok'){ state = 'loading'; render(); }
+    try{
+      await syncOnce();
+      const data = await readAll();
+      if(me !== seq) return;
+      rows = data; state = 'ok'; render();
+    }catch(e){
+      if(me !== seq) return;
+      state = 'fail';
+      lastErr = shortErr(e);
+      rows = store.cache().map(o => ({ n: o.n, t: o.t, a: o.a, d: o.d || today() }));
+      render('云端没连上（' + lastErr + '），先显示这台设备上存过的留言；连通后会自动同步。');
+    }
+  }
+  window.__notesRefresh = refresh;
+
+  /* ---------- 提交 ---------- */
+  let busy = false;
+  async function submit(){
+    if(busy) return;
     const txt  = (textEl.value || '').trim();
     const nick = (nameEl.value || '').trim();
     const anon = anonEl.checked;
@@ -2927,15 +3044,37 @@ document.getElementById('dlBtn').addEventListener('click', () => {
       errEl.textContent = '这句话里有不太合适的词，换个说法吧。';
       return;
     }
-    const arr = load();
-    arr.unshift({ n: anon ? '' : nick, t: txt, a: anon ? 1 : 0, d: today() });
-    save(arr);
-    textEl.value = '';
-    lenEl.textContent = '0';
-    anonEl.checked = false;
-    nameEl.disabled = false;
-    render();
-    if(typeof toast === 'function') toast('已经贴到墙上了');
+
+    const note = { n: anon ? '' : nick, t: txt, a: anon ? 1 : 0, d: today() };
+    busy = true;
+    sendEl.disabled = true;
+    if(sendSpan) sendSpan.textContent = '贴上中…';
+    try{
+      await write(note);
+      const cache = store.cache();
+      cache.unshift(note);
+      store.cacheSet(cache);
+      textEl.value = '';
+      lenEl.textContent = '0';
+      anonEl.checked = false;
+      nameEl.disabled = false;
+      busy = false;
+      sendEl.disabled = false;
+      if(sendSpan) sendSpan.textContent = '贴到墙上';
+      if(typeof toast === 'function') toast('已经贴到墙上了');
+      await refresh();
+      return;
+    }catch(e){
+      const q = store.out();
+      q.unshift(note);
+      store.outSet(q);
+      errEl.textContent = '网络没连上，先存在你的设备里；下次打开会自动补传。';
+      if(state === 'ok') render('※ 有一条留言还没上传成功，网络好了会自动补上。');
+    }finally{
+      busy = false;
+      sendEl.disabled = false;
+      if(sendSpan) sendSpan.textContent = '贴到墙上';
+    }
   }
 
   textEl.addEventListener('input', () => { lenEl.textContent = String(textEl.value.length); });
@@ -2945,7 +3084,9 @@ document.getElementById('dlBtn').addEventListener('click', () => {
     if(anonEl.checked){ nameEl.value = ''; }
   });
 
+  state = 'loading';
   render();
+  refresh();
 })();
 
 /* ============================================================
@@ -3453,6 +3594,7 @@ document.getElementById('dlBtn').addEventListener('click', () => {
       if(window.__jiReset) window.__jiReset();
       setTimeout(() => window.dispatchEvent(new Event('resize')), 40);
     }
+    if(target.id === 'wish' && window.__notesRefresh) window.__notesRefresh();
     if(window.__drift) window.__drift.on(target.id);
 
     const hh = hashOf(target.id);
