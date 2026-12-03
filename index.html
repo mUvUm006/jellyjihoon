@@ -2311,22 +2311,15 @@ document.getElementById('dlBtn').addEventListener('click', () => {
   }
 
   /* ---------- HUD ---------- */
-  const comboEl = document.getElementById('mCombo');
+  const comboNumEl = document.getElementById('g-combo');
   function updateHud(){
-    if(comboEl){
-      const cur = Math.max(1, combo);
-      Array.from(comboEl.children).forEach((el, i) => {
-        el.classList.toggle('on', i < Math.min(4, cur) - 0);
-      });
-    }
     document.getElementById('g-score').textContent = score.toLocaleString('en-US');
-    const comboEl = document.getElementById('g-combo');
-    if(comboEl.textContent !== String(combo)){
-      comboEl.textContent = combo;
+    if(comboNumEl && comboNumEl.textContent !== String(combo)){
+      comboNumEl.textContent = combo;
       if(combo > 0){
-        comboEl.classList.remove('pop');
-        void comboEl.offsetWidth;
-        comboEl.classList.add('pop');
+        comboNumEl.classList.remove('pop');
+        void comboNumEl.offsetWidth;
+        comboNumEl.classList.add('pop');
       }
     }
     document.getElementById('g-acc').textContent = judgedCount
@@ -2455,9 +2448,21 @@ document.getElementById('dlBtn').addEventListener('click', () => {
         audio.muted = muted;
         audio.currentTime = FIRST_BEAT_S + LEAD_T0 / 1000;
       } catch(e){}
+      const seekTo = FIRST_BEAT_S + LEAD_T0 / 1000;
       const p = audio.play();
       if(p && p.then){
-        p.then(() => { audioOk = true; })
+        p.then(() => {
+          // 有些环境不支持跳转（seekable 为空 / 服务器不认 Range），音乐对不上谱面就改用节拍器
+          if(Math.abs(audio.currentTime - seekTo) > 1.2){
+            try { audio.pause(); } catch(e){}
+            audioOk = false; fallback = true;
+            t0 = performance.now();
+            startMetronome();
+            toast('这段音频没法跳到谱面位置，先用节拍器代替');
+          }else{
+            audioOk = true;
+          }
+        })
          .catch(() => {
            audioOk = false; fallback = true;
            t0 = performance.now();
